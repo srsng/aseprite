@@ -1,9 +1,9 @@
 name: build
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 jobs:
   build:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +22,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         submodules: 'recursive'
+        fetch-tags: true
     - name: Install Dependencies
       shell: bash
       run: |
@@ -34,8 +35,15 @@ jobs:
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
             libfontconfig1-dev
         fi
-    - name: Install Skia
+    - name: Cache Skia
+      id: skia-cache
       if: ${{ matrix.ui == 'gui' }}
+      uses: actions/cache@v6
+      with:
+        path: skia
+        key: skia-${{ matrix.os }}-${{ hashFiles('laf/misc/skia-tag.txt') }}
+    - name: Install Skia
+      if: ${{ matrix.ui == 'gui' && steps.skia-cache.outputs.cache-hit != 'true' }}
       shell: bash
       run: |
         if [[ "${{ runner.os }}" == "Windows" ]] ; then
@@ -83,6 +91,7 @@ jobs:
           -DCMAKE_OSX_DEPLOYMENT_TARGET=10.14 \
           -DENABLE_TESTS=ON \
           -DENABLE_SCRIPTING=$enable_scripting \
+          -DENABLE_I18N_STRINGS=ON \
           -DENABLE_CCACHE=ON \
           -DLAF_BACKEND=$laf_backend \
           -DSKIA_DIR=$(realpath skia) \
@@ -108,3 +117,137 @@ jobs:
         export ASEPRITE=$PWD/build/bin/aseprite
         cd tests
         $XVFB bash run-tests.sh
+    - name: Compute version
+      id: version
+      if: ${{ matrix.ui == 'gui' && matrix.build_type == 'RelWithDebInfo' }}
+      shell: bash
+      run: |
+        version=$(git describe --tags --always --dirty | sed 's/^v//')
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "Aseprite version: $version"
+    - name: Package (Windows)
+      if: ${{ runner.os == 'Windows' && matrix.ui == 'gui' && matrix.build_type == 'RelWithDebInfo' }}
+      shell: pwsh
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = $env:VERSION
+        $name = "Aseprite-$version-windows-x64"
+        $stage = "dist/$name"
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        Copy-Item build/bin/aseprite.exe $stage
+        Copy-Item build/bin/data $stage/data -Recurse
+        Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -CompressionLevel Optimal
+
+        # 产物校验：zip 里有 exe 和 data，解压出来的 exe 能运行
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/$name.zip"))
+        $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\','/' })
+        $zip.Dispose()
+        $missing = @("$name/aseprite.exe", "$name/data/gui.xml") | Where-Object { $entries -notcontains $_ }
+        if ($missing) { throw "zip is missing: $($missing -join ', ')" }
+
+        Expand-Archive "dist/$name.zip" "dist/verify" -Force
+        & "dist/verify/$name/aseprite.exe" --version
+        if ($LASTEXITCODE -ne 0) { throw "packaged aseprite.exe failed to run" }
+        Remove-Item -Recurse -Force "dist/verify"
+        "{0}: {1:N1} MB" -f $name, ((Get-Item "dist/$name.zip").Length / 1MB)
+    - name: Package (Linux)
+      if: ${{ runner.os == 'Linux' && matrix.ui == 'gui' && matrix.build_type == 'RelWithDebInfo' }}
+      shell: bash
+      run: |
+        version="${{ steps.version.outputs.version }}"
+        name="Aseprite-$version-linux-x64"
+        stage="dist/$name"
+        mkdir -p "$stage"
+        cp build/bin/aseprite "$stage/"
+        cp -r build/bin/data "$stage/data"
+        strip "$stage/aseprite" || true
+
+        cat > "$stage/README.txt" <<'EOF'
+        Aseprite for Linux x64
+
+        Run:  ./aseprite            (GUI)
+              ./aseprite --version  (CLI)
+
+        Keep the "data" directory next to the "aseprite" binary.
+
+        If it fails to start, install the runtime libraries (Ubuntu/Debian):
+          sudo apt-get install -y libx11-6 libxcursor1 libxi6 libxrandr2 libgl1 libfontconfig1 libfreetype6 libharfbuzz0b libpixman-1-0 zlib1g
+        EOF
+
+        tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+        # 产物校验：包内文件齐全、没有缺失的动态库、解压后能运行
+        tar -tzf "dist/$name.tar.gz" | grep -qx "$name/aseprite"
+        tar -tzf "dist/$name.tar.gz" | grep -qx "$name/data/gui.xml"
+        if ldd "$stage/aseprite" | grep -q "not found"; then
+          ldd "$stage/aseprite" | grep "not found"
+          exit 1
+        fi
+        mkdir -p dist/verify
+        tar -C dist/verify -xzf "dist/$name.tar.gz"
+        xvfb-run -a "dist/verify/$name/aseprite" --version
+        rm -rf dist/verify
+        ls -lh "dist/$name.tar.gz"
+    - name: Package (macOS)
+      if: ${{ runner.os == 'macOS' && matrix.ui == 'gui' && matrix.build_type == 'RelWithDebInfo' }}
+      shell: bash
+      run: |
+        version="${{ steps.version.outputs.version }}"
+        name="Aseprite-$version-macos-arm64"
+        mkdir -p dist
+
+        # 临时签名，未签名的 app 在 Apple Silicon 上会被直接杀掉
+        codesign --force --deep --sign - build/bin/Aseprite.app
+
+        test -x build/bin/Aseprite.app/Contents/MacOS/aseprite
+        test -f build/bin/Aseprite.app/Contents/Resources/data/gui.xml
+
+        ditto -c -k --keepParent build/bin/Aseprite.app "dist/$name.zip"
+
+        # 产物校验：zip 里是完整的 .app，解压后能运行
+        unzip -l "dist/$name.zip" | grep -q "Aseprite.app/Contents/MacOS/aseprite"
+        mkdir -p dist/verify
+        ditto -x -k "dist/$name.zip" dist/verify
+        "dist/verify/Aseprite.app/Contents/MacOS/aseprite" --version
+        rm -rf dist/verify
+        ls -lh "dist/$name.zip"
+    - name: Upload artifact
+      if: ${{ matrix.ui == 'gui' && matrix.build_type == 'RelWithDebInfo' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: aseprite-${{ runner.os }}
+        path: |
+          dist/*.zip
+          dist/*.tar.gz
+        if-no-files-found: error
+        retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Download artifacts
+      uses: actions/download-artifact@v8
+      with:
+        path: dist
+        pattern: aseprite-*
+        merge-multiple: true
+    - name: Publish release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        ls -lh dist
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release upload "$TAG" dist/* --clobber
+        else
+          gh release create "$TAG" dist/* --title "Aseprite $TAG" --generate-notes --verify-tag
+        fi
